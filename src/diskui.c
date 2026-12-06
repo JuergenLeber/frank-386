@@ -36,9 +36,13 @@ static const DriveInfo drive_table[DRIVE_TOTAL] = {
     { "ATA1-1", "ATA Disk" },  // DRIVE_ATA1_1
 };
 
-// File listing (reduced size to save SRAM)
+// File listing (reduced size to save SRAM). Names longer than
+// MAX_FILENAME_LEN - 1 are not listed: cut short they name no file, and the
+// insert used to fail without a word (a 42-character ISO name did).
 #define MAX_FILES        24
-#define MAX_FILENAME_LEN 32
+#define MAX_FILENAME_LEN 64
+
+#define MENU_STATUS_LEN  56
 
 // Menu state
 static MenuState menu_state   = MENU_CLOSED;
@@ -54,7 +58,9 @@ static bool pending_changed[DRIVE_TOTAL];  // true if user modified this drive
 static bool reboot_required;               // true if any ATA drive was changed
 static char file_list[MAX_FILES][MAX_FILENAME_LEN];
 static int  file_count   = 0;
+static int  files_too_long = 0;  // images skipped: name longer than MAX_FILENAME_LEN - 1
 static int  plasma_frame = 0;  // Animation frame counter
+static char status_msg[MENU_STATUS_LEN];  // an error to show in the main menu
 
 // Bottom row index: either "Save and Exit" or "Save and Reboot"
 #define MAIN_MENU_ROWS  (DRIVE_TOTAL + 1)
@@ -126,6 +132,21 @@ static void reset_pending(void) {
         pending_filename[i][0] = '\0';
     }
     reboot_required = false;
+    status_msg[0] = '\0';
+}
+
+// Print name at (x, y) in at most width columns, "..." at the end if cut.
+static void print_fitted(int x, int y, const char *name, int width, uint8_t attr) {
+    char buf[MAX_FILENAME_LEN];
+    if (width >= (int)sizeof(buf)) width = sizeof(buf) - 1;
+    size_t len = strlen(name);
+    if ((int)len <= width) {
+        osd_print(x, y, name, attr);
+        return;
+    }
+    memcpy(buf, name, width - 3);
+    memcpy(buf + width - 3, "...", 4);
+    osd_print(x, y, buf, attr);
 }
 
 // --------------------------------------------------------------------------
@@ -190,10 +211,8 @@ static void draw_main_menu(void) {
 
         const char *filename = get_display_filename(i);
         if (filename) {
-            char truncated[24];
-            strncpy(truncated, filename, 23);
-            truncated[23] = '\0';
-            osd_print(MENU_X + 22, y, truncated, attr);
+            /* up to the [Eject] column, one blank before it */
+            print_fitted(MENU_X + 22, y, filename, MENU_W - 12 - 22 - 1, attr);
         } else {
             osd_print(MENU_X + 22, y, "[empty]", OSD_ATTR(OSD_LIGHTGRAY, OSD_BLUE));
         }
@@ -207,7 +226,9 @@ static void draw_main_menu(void) {
 
     // Blank line + reboot notification + blank line
     int notify_y = MENU_Y + 3 + DRIVE_TOTAL;
-    if (reboot_required) {
+    if (status_msg[0]) {
+        osd_print_center(notify_y, status_msg, OSD_ATTR(OSD_WHITE, OSD_RED));
+    } else if (reboot_required) {
         osd_print_center(notify_y, "! Reboot required for HDD changes !", OSD_ATTR(OSD_WHITE, OSD_RED));
     }
 
@@ -248,7 +269,8 @@ static void draw_file_browser(void) {
         if (file_idx == selected_file) {
             osd_print(FILE_X + 2, y, ">", attr);
         }
-        osd_print(FILE_X + 4, y, file_list[file_idx], attr);
+        /* up to the scroll arrows' column, one blank before it */
+        print_fitted(FILE_X + 4, y, file_list[file_idx], FILE_W - 3 - 4 - 1, attr);
     }
 
     if (file_scroll_offset > 0) {
@@ -258,11 +280,17 @@ static void draw_file_browser(void) {
         osd_putchar(FILE_X + FILE_W - 3, FILE_Y + FILE_H - 2, '\x1f', OSD_ATTR_HIGHLIGHT);
     }
 
-    if (file_count == 0) {
+    if (file_count == 0 && !files_too_long) {
         osd_print_center(FILE_Y + FILE_H / 2, "No disk images found in 386/", OSD_ATTR_DISABLED);
     }
 
     int help_y = FILE_Y + FILE_H - 2;
+    if (files_too_long) {
+        char note[56];
+        snprintf(note, sizeof(note), " %d not shown: name over %d characters ",
+                 files_too_long, MAX_FILENAME_LEN - 1);
+        osd_print_center(help_y - 1, note, OSD_ATTR(OSD_WHITE, OSD_RED));
+    }
     osd_fill(FILE_X + 1, help_y, FILE_W - 2, 1, ' ', OSD_ATTR_NORMAL);
     osd_print(FILE_X + 2, help_y, "\x18/\x19: Navigate   Enter: Select   Esc: Cancel", OSD_ATTR_HIGHLIGHT);
 }
@@ -277,6 +305,7 @@ static void scan_disk_images(int drive_idx) {
     FRESULT res;
 
     file_count = 0;
+    files_too_long = 0;
     memset(file_list, 0, sizeof(file_list));
 
     res = f_opendir(&dir, "386");
@@ -292,8 +321,11 @@ static void scan_disk_images(int drive_idx) {
         if (!ext) continue;
 
         if (ext_accepted_for_drive(ext, drive_idx)) {
-            strncpy(file_list[file_count], fno.fname, MAX_FILENAME_LEN - 1);
-            file_list[file_count][MAX_FILENAME_LEN - 1] = '\0';
+            if (strlen(fno.fname) > MAX_FILENAME_LEN - 1) {
+                files_too_long++;
+                continue;
+            }
+            strcpy(file_list[file_count], fno.fname);
             file_count++;
         }
     }
@@ -327,6 +359,7 @@ static void select_file(void) {
     strncpy(pending_filename[drive_idx], file_list[selected_file], MAX_FILENAME_LEN - 1);
     pending_filename[drive_idx][MAX_FILENAME_LEN - 1] = '\0';
     pending_changed[drive_idx] = true;
+    status_msg[0] = '\0';
 
     if (drive_idx >= 2) reboot_required = true;
 
@@ -338,6 +371,7 @@ static void eject_pending(void) {
     int drive_idx = selected_row;
     pending_filename[drive_idx][0] = '\0';
     pending_changed[drive_idx] = true;
+    status_msg[0] = '\0';
 
     if (drive_idx >= 2) reboot_required = true;
 
@@ -345,9 +379,13 @@ static void eject_pending(void) {
 }
 
 static void apply_and_close(void) {
-    // Apply all pending changes
+    bool failed = false;
+
+    // Apply all pending changes. Each one applied is no longer pending, so
+    // after a failure the menu shows what the drives really hold now.
     for (int i = 0; i < DRIVE_TOTAL; i++) {
         if (!pending_changed[i]) continue;
+        pending_changed[i] = false;
 
         if (pending_filename[i][0] == '\0') {
             // Eject
@@ -358,17 +396,33 @@ static void apply_and_close(void) {
             }
         } else {
             // Insert
+            bool ok;
             if (i < 2) {
-                insertdisk(i, true, false, pending_filename[i]);
+                ok = insertdisk(i, true, false, pending_filename[i]);
             } else {
                 int ata_index = i - 2;
                 bool is_cdrom = file_is_iso(pending_filename[i]);
-                insertdisk(ata_index, false, is_cdrom, pending_filename[i]);
+                ok = insertdisk(ata_index, false, is_cdrom, pending_filename[i]);
+            }
+            if (!ok && !failed) {
+                failed = true;
+                snprintf(status_msg, sizeof(status_msg), " Cannot open %.*s ",
+                         (int)sizeof(status_msg) - 16, pending_filename[i]);
             }
         }
     }
 
-    config_save_disks();
+    if (!config_save_disks() && !failed) {
+        failed = true;
+        snprintf(status_msg, sizeof(status_msg), " Could not save config.ini ");
+    }
+
+    // Stay open on an error: rebooting would hide it (and lose the change)
+    if (failed) {
+        selected_row = ROW_ACTION;
+        draw_main_menu();
+        return;
+    }
 
     if (reboot_required) {
         *(uint32_t*)(0x20000000 + (512ul << 10) - 32) = 0x1927fa52;

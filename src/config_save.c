@@ -255,11 +255,22 @@ bool config_hw_changed(void) { return cfg_hw_changed; }
 bool config_has_changes(void) { return cfg_changed; }
 void config_clear_changes(void) { cfg_changed = false; cfg_hw_changed = false; }
 
-// Write a line to file
+// Write a line to file; a failure is remembered in write_ok
+static bool write_ok;
 static bool write_line(FIL *fp, const char *line) {
     UINT bw;
     FRESULT res = f_write(fp, line, strlen(line), &bw);
-    return (res == FR_OK && bw == strlen(line));
+    bool ok = (res == FR_OK && bw == strlen(line));
+    if (!ok) write_ok = false;
+    return ok;
+}
+
+// key=value for a disk image: written in parts, a name of any length fits
+static void write_disk_line(FIL *fp, const char *key, const char *fname) {
+    write_line(fp, key);
+    write_line(fp, "=");
+    write_line(fp, fname);
+    write_line(fp, "\n");
 }
 
 bool config_save_all(void) {
@@ -271,6 +282,7 @@ bool config_save_all(void) {
 
     res = f_open(&fp, CONFIG_FILE_PATH, FA_WRITE | FA_CREATE_ALWAYS);
     if (res != FR_OK) return false;
+    write_ok = true;
 
     // Write [pc] section
     write_line(&fp, "[pc]\n");
@@ -295,19 +307,15 @@ bool config_save_all(void) {
     for (int i = 0; i < 2; i++) {
         const char *fname = fdd_get_filename(i);
         if (fname && fname[0]) {
-            snprintf(line, sizeof(line), "fd%c=%s\n", 'a' + i, fname);
-            write_line(&fp, line);
+            char key[4] = { 'f', 'd', (char)('a' + i), 0 };
+            write_disk_line(&fp, key, fname);
         }
     }
     for (int i = 0; i < 4; i++) {
         const char *fname = ata_get_filename(i);
         if (fname && fname[0]) {
-            if (ata_is_cdrom(i)) {
-                snprintf(line, sizeof(line), "cd%c=%s\n", 'a' + i, fname);
-            } else {
-                snprintf(line, sizeof(line), "hd%c=%s\n", 'a' + i, fname);
-            }
-            write_line(&fp, line);
+            char key[4] = { ata_is_cdrom(i) ? 'c' : 'h', 'd', (char)('a' + i), 0 };
+            write_disk_line(&fp, key, fname);
         }
     }
 
@@ -357,7 +365,8 @@ bool config_save_all(void) {
     snprintf(line, sizeof(line), "mouse_sensitivity=%d\n", cfg_mouse_sensitivity);
     write_line(&fp, line);
 
-    f_close(&fp);
+    if (f_close(&fp) != FR_OK) write_ok = false;
+    if (!write_ok) return false;
     cfg_changed = false;
     cfg_hw_changed = false;
     return true;
