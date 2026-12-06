@@ -19,6 +19,7 @@
 #include "hardware/gpio.h"
 #include "hardware/flash.h"
 #include "hardware/watchdog.h"
+#include "hardware/adc.h"
 
 #include "hardware/structs/qmi.h"
 
@@ -915,8 +916,9 @@ static void configure_clocks(void) {
 static enum vreg_voltage get_voltage_for_freq(int mhz) {
     int v = config_get_voltage();
     if (v >= 0) return (enum vreg_voltage)v;  /* user override */
-    /* auto: safe defaults per frequency */
-    if (mhz > 504) return VREG_VOLTAGE_1_65;
+    /* auto: safe defaults per frequency (504 MHz, also forced by HDMI,
+     * needs 1.65 V; it used to fall through to 1.60 V here) */
+    if (mhz >= 504) return VREG_VOLTAGE_1_65;
     if (mhz >= 378) return VREG_VOLTAGE_1_60;
     return VREG_VOLTAGE_1_50;
 }
@@ -1382,9 +1384,24 @@ void __attribute__((noreturn)) platform_reboot(bool bootsel) {
     while (1) tight_loop_contents();
 }
 
+/* The chip's temperature in tenths of a degree C, from the on-die sensor
+ * (datasheet formula, ADC reference taken as 3.3 V: a few degrees off) */
+static int chip_temp_deci_c(void) {
+    static bool ready;
+    if (!ready) {
+        adc_init();
+        adc_set_temp_sensor_enabled(true);
+        ready = true;
+    }
+    adc_select_input(ADC_TEMPERATURE_CHANNEL_NUM);
+    float v = adc_read() * (3.3f / 4096.0f);
+    return (int)((27.0f - (v - 0.706f) / 0.001721f) * 10.0f);
+}
+
 /* Console commands for the bench (bytes from stdio: the UART or USB CDC):
  * "~BOOT~" reboots into BOOTSEL (then picotool load -x), "~RST~" reboots,
- * "~STAT~" prints the HDMI output's counters. */
+ * "~STAT~" prints the clock, voltage, chip temperature and the HDMI output's
+ * counters. */
 static void console_poll(void) {
     static const char *const cmds[] = {"~BOOT~", "~RST~", "~STAT~"};
     static unsigned pos[3];
@@ -1397,8 +1414,12 @@ static void console_poll(void) {
             pos[c] = 0;
             if (c == 2) {
                 extern bool SELECT_VGA;
+                int t = chip_temp_deci_c();
+                printf("\nchip: %lu MHz, %u mV, %d.%d C\n",
+                       (unsigned long)(clock_get_hz(clk_sys) / 1000000),
+                       vreg_to_mv(vreg_get_voltage()), t / 10, (t < 0 ? -t : t) % 10);
                 if (!SELECT_VGA)
-                    printf("\nHDMI: frames %lu, line IRQ max %lu us, starved frames %lu, "
+                    printf("HDMI: frames %lu, line IRQ max %lu us, starved frames %lu, "
                            "restarts %lu, audio underruns %lu, drops %lu\n",
                            (unsigned long)hdmi_frame_count, (unsigned long)hdmi_irq_max_us,
                            (unsigned long)hdmi_underruns, (unsigned long)hdmi_resyncs,
