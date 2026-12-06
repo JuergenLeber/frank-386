@@ -14,8 +14,8 @@ endif()
 # ====================================================================================
 cmake_minimum_required(VERSION 3.13)
 
-# Board configuration variant (M1, M2, PC, Z2 or C2)
-set(BOARD "M2" CACHE STRING "Board variant: M1, M2, PC, Z2 or C2")
+# Board configuration variant (M1, M2, PC, Z2, C2 or NX)
+set(BOARD "M2" CACHE STRING "Board variant: M1, M2, PC, Z2, C2 or NX")
 # Alias for backwards compatibility
 if(DEFINED BOARD_VARIANT AND NOT DEFINED BOARD)
     set(BOARD ${BOARD_VARIANT})
@@ -43,6 +43,25 @@ elseif(BOARD STREQUAL "C2")
     if(NOT FORCE_VGA)
         set(FORCE_HDMI ON CACHE BOOL "Force HDMI" FORCE)
     endif()
+elseif(BOARD STREQUAL "NX")
+    # FRANK Next master: RP2350B like C2's, with the console on GPIO46/45
+    # (GPIO0/1 are the SDIO card's CMD and CLK). USB HID is the only input
+    # and HDMI the only output, as on C2.
+    set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards CACHE PATH "" FORCE)
+    set(PICO_BOARD "frank_next_master" CACHE STRING "Pico board type" FORCE)
+    # NX_USB_CDC: a bench build, the master's USB port the CDC console (and
+    # ~BOOT~ for picotool) instead of the keyboard host. J2's RX does not
+    # reach the RP on the bench board (GPIO45 stays high), so the UART
+    # console is output only there.
+    option(NX_USB_CDC "NX: USB CDC console instead of the USB HID host" OFF)
+    if(NX_USB_CDC)
+        set(USB_HID_ENABLED OFF CACHE BOOL "USB HID host" FORCE)
+    else()
+        set(USB_HID_ENABLED ON CACHE BOOL "USB HID host" FORCE)
+    endif()
+    if(NOT FORCE_VGA)
+        set(FORCE_HDMI ON CACHE BOOL "Force HDMI" FORCE)
+    endif()
 else()
     # Set board to Pico 2 (RP2350)
     set(PICO_BOARD pico2 CACHE STRING "Pico board type")
@@ -59,6 +78,7 @@ set(CPU_SPEED "504" CACHE STRING "CPU clock in MHz: 378, 504")
 
 # PSRAM speed configuration (133, 166 MHz target)
 set(PSRAM_SPEED "66" CACHE STRING "PSRAM max frequency in MHz: 66, 84, 100, 133, 166")
+set(FLASH_SPEED "66" CACHE STRING "Flash (QSPI XIP) max frequency in MHz")
 
 # Enable LTEMM support (performance degradation is expected)
 option(EMM "Enable LTEMM support" OFF)
@@ -95,6 +115,8 @@ elseif(BOARD STREQUAL "Z2")
     SET(BUILD_NAME "z0p2-${BUILD_NAME}")
 elseif(BOARD STREQUAL "C2")
     SET(BUILD_NAME "c2p2-${BUILD_NAME}")
+elseif(BOARD STREQUAL "NX")
+    SET(BUILD_NAME "nxp2-${BUILD_NAME}")
 else()  # M2
     SET(BUILD_NAME "m2p2-${BUILD_NAME}")
 endif()
@@ -122,7 +144,10 @@ endif()
 
 include(pico_sdk_import.cmake)
 
-set(OUTPUT_DIR "${CMAKE_SOURCE_DIR}/bin/${CMAKE_BUILD_TYPE}")
+# Static libraries in the build directory: in the source tree's bin/ every
+# build directory shared one libsdcard.a, and a C2 build's (SPI) was linked
+# into the NX one (SDIO) that came after it.
+set(OUTPUT_DIR "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${OUTPUT_DIR}")
 
 project(${BUILD_NAME} C CXX ASM)
@@ -160,6 +185,53 @@ target_link_libraries(fatfs pico_stdlib)
 #=============================================================================
 # SD Card Driver
 #=============================================================================
+if(BOARD STREQUAL "NX")
+# FRANK Next: the card in 4-bit SDIO (rabbitholecomputing's SDIO_RP2350, MIT,
+# with frank-react's FatFs diskio). Same target name, so nothing else changes.
+# A card left in SPI mode (frank-test checks cards in SPI mode; only a power
+# cycle undoes it) falls back to drivers/sdcard's PIO SPI on the same pins,
+# its FatFs entry points renamed spi_disk_* (sd_sdio.c).
+add_library(sdcard
+    drivers/sdio/sdio_rp2350.cpp
+    drivers/sdio/sd_sdio.c
+    drivers/sdcard/sdcard.c
+    drivers/sdcard/pio_spi.c
+)
+target_include_directories(sdcard PUBLIC drivers/sdio drivers/sdcard drivers/fatfs src)
+target_compile_definitions(sdcard PRIVATE BOARD_${BOARD} RP2350_BUILD=1 SD_SPI_FALLBACK=1)
+# Single sectors read as their 8-sector group (sd_sdio.c). Reading an 11 MB
+# file twice through the emulated IDE disk: 14.1 / 15.0 s without, 5.5 / 5.5 s
+# with.
+# The OPL2 synth on core 1 (adlib.c: adlib_core1_poll) instead of a 1 kHz
+# timer on core 0, where it was ~18% of the emulation in Doom with music.
+option(NX_ADLIB_CORE1 "NX: render AdLib music on core 1" ON)
+option(NX_READAHEAD "NX: read single sectors as their 8-sector group" ON)
+if(NOT NX_READAHEAD)
+    target_compile_definitions(sdcard PRIVATE SD_READAHEAD=0)
+endif()
+if(NX_ADLIB_CORE1)
+    set(ADLIB_CORE1_DEF ADLIB_CORE1=1)
+endif()
+# The slave as a cache of the card's groups (slave/sdcache, link/sc_master.c):
+# frank-react's link session over link_bus, PIO2. Off by default: a group back
+# from the slave cost what one from the card does (~0.9 ms: three control
+# frames, 4 KB over the link and its PSRAM copy against one 8-sector SDIO
+# command), and putting every group there made a cold read 30% slower
+# (7.2 / 5.7 s on the test above).
+option(NX_SLAVE_CACHE "NX: cache SD sectors in the slave's PSRAM" OFF)
+if(NX_SLAVE_CACHE)
+    target_sources(sdcard PRIVATE link/link_bus.c link/link_session.c link/link_proto.c link/sc_master.c)
+    target_include_directories(sdcard PUBLIC link)
+    target_compile_definitions(sdcard PUBLIC SD_SLAVE_CACHE=1 LINK_CTRL_CLKDIV=4.0f)
+    pico_generate_pio_header(sdcard ${CMAKE_CURRENT_LIST_DIR}/link/link_bus.pio)
+    target_link_libraries(sdcard hardware_gpio)
+endif()
+set_source_files_properties(drivers/sdcard/sdcard.c PROPERTIES COMPILE_DEFINITIONS
+    "SDCARD_PIO=1;disk_initialize=spi_disk_initialize;disk_status=spi_disk_status;disk_read=spi_disk_read;disk_write=spi_disk_write;disk_ioctl=spi_disk_ioctl;get_fattime=spi_get_fattime")
+target_link_libraries(sdcard pico_stdlib hardware_pio hardware_dma hardware_clocks)
+pico_generate_pio_header(sdcard ${CMAKE_CURRENT_LIST_DIR}/drivers/sdio/sdio_rp2350.pio)
+pico_generate_pio_header(sdcard ${CMAKE_CURRENT_LIST_DIR}/drivers/sdcard/spi.pio)
+else()
 add_library(sdcard
     drivers/sdcard/sdcard.c
     drivers/sdcard/pio_spi.c
@@ -172,6 +244,7 @@ target_compile_definitions(sdcard PRIVATE
 )
 target_link_libraries(sdcard pico_stdlib hardware_spi hardware_pio hardware_dma)
 pico_generate_pio_header(sdcard ${CMAKE_CURRENT_LIST_DIR}/drivers/sdcard/spi.pio)
+endif()
 
 #=============================================================================
 # Unified PS/2 Driver (keyboard + mouse on shared PIO)
@@ -236,6 +309,7 @@ set_source_files_properties(drivers/hdmi/hdmi.c PROPERTIES COMPILE_OPTIONS "-fno
 #=============================================================================
 add_library(audio_driver
     drivers/audio/audio.c
+    $<$<STREQUAL:${BOARD},NX>:${CMAKE_CURRENT_LIST_DIR}/drivers/audio/tlv320.c>
 )
 target_include_directories(audio_driver PUBLIC drivers/audio src)
 target_compile_definitions(audio_driver PRIVATE
@@ -243,7 +317,7 @@ target_compile_definitions(audio_driver PRIVATE
     SOUND_FREQUENCY=44100
 )
 pico_generate_pio_header(audio_driver ${CMAKE_CURRENT_LIST_DIR}/drivers/audio/audio_i2s.pio)
-target_link_libraries(audio_driver pico_stdlib hardware_dma hardware_pio hardware_clocks hardware_sync hardware_irq hardware_pwm video_driver)
+target_link_libraries(audio_driver pico_stdlib hardware_dma hardware_pio hardware_clocks hardware_sync hardware_irq hardware_pwm hardware_i2c video_driver)
 
 #=============================================================================
 # USB HID Keyboard Driver (optional)
@@ -261,8 +335,7 @@ endif()
 #=============================================================================
 set(EMU_CORE_SOURCES
     # CPU and core
-    src/i386.c
-    src/i386_arm.S   # ARM assembly optimizations for hot paths
+    src/i386.c       # frank-react's core: fastloop.inc is #included here
     src/pc.c
 
     # Peripheral chips
@@ -322,6 +395,7 @@ add_executable(${BUILD_NAME}
     src/config_save.c
     src/ps2kbd_mrmltr.cpp
     src/ps2kbd_wrapper.cpp
+    src/cxx_nothrow.cpp
     ${EMU_CORE_SOURCES}
 )
 
@@ -362,6 +436,7 @@ target_compile_definitions(${BUILD_NAME} PRIVATE
     CPU_CLOCK_MHZ=${CPU_SPEED}
     CPU_VOLTAGE=${CPU_VOLTAGE}
     PSRAM_MAX_FREQ_MHZ=${PSRAM_SPEED}
+    FLASH_MAX_FREQ_MHZ=${FLASH_SPEED}
 
     # Platform identification
     PICO_ON_DEVICE=1
@@ -398,6 +473,10 @@ target_compile_definitions(${BUILD_NAME} PRIVATE
     EMU8950_NO_PERCUSSION_MODE=1
     EMU8950_LINEAR=1
 )
+
+if(ADLIB_CORE1_DEF)
+    target_compile_definitions(${BUILD_NAME} PRIVATE ${ADLIB_CORE1_DEF})
+endif()
 
 # Add DEBUG_ENABLED if enabled
 if(DEBUG_ENABLED)
@@ -443,16 +522,8 @@ option(PC_SAMPLE "Sample core-0 PC to find interpreter hot spots" OFF)
 
 # Basic-block discovery and reuse profiling. Stage 1 of the JIT.
 # SD block cache in the slave RP2350's PSRAM (C2 only). See src/diskcache.h.
-# Inline the instruction-fetch fast path. Worth +5.6% but costs ~12 KB of
-# RAM, so it is on only for the board it was measured and boot-tested on.
-if(BOARD STREQUAL "C2")
-    option(FAST_FETCH "Inline the instruction-fetch fast path" ON)
-else()
-    option(FAST_FETCH "Inline the instruction-fetch fast path" OFF)
-endif()
-if(FAST_FETCH)
-    target_compile_definitions(${BUILD_NAME} PRIVATE FAST_FETCH=1)
-endif()
+# (FAST_FETCH is gone: frank-react's core reads instructions straight from
+# guest memory, inline, on every board.)
 
 option(DISK_CACHE "C2: cache SD blocks in the slave's PSRAM" OFF)
 if(DISK_CACHE AND BOARD STREQUAL "C2")
@@ -491,8 +562,46 @@ target_compile_options(${BUILD_NAME} PRIVATE
     -fdata-sections
 )
 
-# ARM assembly flags for Cortex-M33
-set_source_files_properties(src/i386_arm.S PROPERTIES
+# SRAM holds cpu_exec1 (the interpreter real-mode and 16-bit code runs on) or
+# the fast loop and its kernel, not both: ON = cpu_exec1 (default; the fast
+# loop is then not run at all: from flash it was slower than cpu_exec1 alone,
+# see fastloop.inc), OFF = frank-react's layout, the loop in SRAM.
+option(CPU_EXEC1_SRAM "cpu_exec1 in SRAM, no fast loop" ON)
+if(CPU_EXEC1_SRAM)
+    target_compile_definitions(${BUILD_NAME} PRIVATE CPU_EXEC1_SRAM=1 FX_SRAM=0)
+else()
+    target_compile_definitions(${BUILD_NAME} PRIVATE CPU_EXEC1_SRAM=0 FX_SRAM=1)
+endif()
+# The real-mode JIT (src/jit16.inc): blocks of 16-bit code as calls to
+# per-instruction helpers, from a code cache in SRAM. Needs cpu_exec1 in SRAM.
+option(CPU_JIT16 "real-mode JIT (src/jit16.inc)" OFF)
+option(CPU_JIT16_STATS "the JIT: its counters on the board (jit_stat_*)" OFF)
+option(CPU_JIT16_PROF "the JIT: count the interpreter's real-mode opcodes (jit_prof_op)" OFF)
+if(CPU_JIT16 AND CPU_EXEC1_SRAM)
+    target_compile_definitions(${BUILD_NAME} PRIVATE JIT16=1)
+    if(BOARD STREQUAL "NX")
+        # The CPU's SRAM as an overlay chosen at boot by the jit setting
+        # (config.ini jit=0|1): the classic interpreter, or the compact one
+        # with the JIT and a cache that fills the rest of the same SRAM.
+        pico_set_linker_script(${BUILD_NAME} ${CMAKE_CURRENT_LIST_DIR}/boards/memmap_nx_overlay.ld)
+        target_compile_definitions(${BUILD_NAME} PRIVATE EXEC1_OVERLAY=1 JIT_CACHE_BYTES=61440)
+    endif()
+    if(CPU_JIT16_STATS)     # (the per-block-run counters, read over SWD)
+        target_compile_definitions(${BUILD_NAME} PRIVATE JIT_STATS=1)
+    endif()
+    if(CPU_JIT16_PROF)
+        # (its tables: room from the code cache)
+        target_compile_definitions(${BUILD_NAME} PRIVATE JIT_PROF=1 JIT_CACHE_BYTES=61440)
+    endif()
+endif()
+# The i386 core's fast loop (fastloop.inc) and its Thumb-2 kernel
+# (fastloop_m33.S), from frank-react. -DFX_KERNEL=OFF: the C fast loop alone.
+option(FX_KERNEL "the fast loop's Thumb-2 kernel" ON)
+if(FX_KERNEL AND NOT CPU_EXEC1_SRAM)
+    target_sources(${BUILD_NAME} PRIVATE src/fastloop_m33.S)
+    target_compile_definitions(${BUILD_NAME} PRIVATE FX_KERNEL=1)
+endif()
+set_source_files_properties(src/fastloop_m33.S PROPERTIES
     COMPILE_FLAGS "-mcpu=cortex-m33 -mthumb"
 )
 
@@ -528,6 +637,10 @@ if(USB_HID_ENABLED)
         # master is not something to attempt blind.
         message(STATUS "USB HID enabled: console on UART0 (J2, GPIO0/1)")
         pico_enable_stdio_uart(${BUILD_NAME} 1)
+    elseif(BOARD STREQUAL "NX")
+        # FRANK Next: J2 (GPIO46 TX, GPIO45 RX, 115200), as C2's J2.
+        message(STATUS "USB HID enabled: console on UART0 (J2, GPIO46/45)")
+        pico_enable_stdio_uart(${BUILD_NAME} 1)
     elseif(BOARD STREQUAL "Z2")
         # Z2's GPIO0/1 carry the PS/2 mouse, which board_config.h drops
         # in a USB HID build, so the UART console can have them.
@@ -542,7 +655,11 @@ if(USB_HID_ENABLED)
 else()
     # USB Serial console (when USB HID is disabled)
     pico_enable_stdio_usb(${BUILD_NAME} 1)
-    pico_enable_stdio_uart(${BUILD_NAME} 0)
+    if(BOARD STREQUAL "NX")
+        pico_enable_stdio_uart(${BUILD_NAME} 1)     # J2 as well (output)
+    else()
+        pico_enable_stdio_uart(${BUILD_NAME} 0)
+    endif()
 endif()
 
 #=============================================================================

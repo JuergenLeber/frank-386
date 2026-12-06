@@ -62,6 +62,11 @@
 #include "codeprofile.h"
 #include "pcsample.h"
 #include "autotype.h"
+#include "disk.h"
+#include "adlib.h"
+#if SD_SLAVE_CACHE
+#include "sc_master.h"
+#endif
 #include "bbprofile.h"
 #include "diskcache.h"
 #include "gameport.h"
@@ -1051,10 +1056,23 @@ static bool init_hardware(void) {
     // Mount SD before video/audio so persistent output overrides can be read
     // before either backend claims its pins.
     DBG_PRINT("Initializing SD card...\n");
+#ifdef SDIO_PIN_CMD
+    DBG_PRINT("  SDIO 4-bit: CMD GPIO%d, CLK GPIO%d, DAT0-3 GPIO%d-%d\n",
+              SDIO_PIN_CMD, SDIO_PIN_CLK, SDIO_PIN_D0, SDIO_PIN_D0 + 3);
+#else
     DBG_PRINT("  SCK GPIO%d, MOSI GPIO%d, MISO GPIO%d, CS GPIO%d%s\n",
               SDCARD_PIN_SPI0_SCK, SDCARD_PIN_SPI0_MOSI, SDCARD_PIN_SPI0_MISO,
               SDCARD_PIN_SPI0_CS, board_is_rp2350pc() ? " (Olimex RP2350pc)" : "");
+#endif
     FRESULT res = f_mount(&fatfs, "", 1);
+#ifdef SDIO_PIN_CMD
+    /* frank-react's platform_mount_sd: a card can miss its first SDIO
+     * bring-up after a reset; it answers within a few retries. */
+    for (int attempt = 0; attempt < 6 && res != FR_OK; attempt++) {
+        sleep_ms(50 << attempt);
+        res = f_mount(&fatfs, "", 1);
+    }
+#endif
     if (res == FR_OK) {
         static FIL fp;  // static: shallow boot stack, see load_rom()
         if (f_open(&fp, VIDEO_MARKER_VGA, FA_READ) == FR_OK) {
@@ -1164,6 +1182,19 @@ static bool init_hardware(void) {
         }
 #endif
     }
+
+#ifdef SDIO_PIN_CMD
+    /* clk_sys is final: the SDIO clock was divided from the boot one (at
+     * 378 -> 504 MHz a 75.6 MHz card clock became 100.8), and the slave's
+     * link times itself from clk_sys on both chips */
+    {
+        extern void sd_clock_changed(void);
+        sd_clock_changed();
+    }
+#endif
+#if SD_SLAVE_CACHE
+    sc_start();
+#endif
 
     /* The configured PSRAM clock is now final. Re-detect at that frequency so
      * the capacity used by the emulator is validated under the actual runtime
@@ -1295,6 +1326,11 @@ static bool init_emulator(void) {
 
     // Create PC instance
     DBG_PRINT("\nCreating PC instance...\n");
+#if EXEC1_OVERLAY
+    /* the CPU in SRAM: the classic interpreter or the JIT (config.ini jit=) */
+    cpui386_select_core(config_get_jit());
+    DBG_PRINT("CPU: %s\n", config_get_jit() ? "real-mode JIT" : "classic interpreter");
+#endif
     pc = pc_new(vga_redraw, platform_poll, NULL, NULL, &config);
     if (!pc) {
         printf("ERROR: Failed to create PC instance\n");
@@ -1383,15 +1419,132 @@ void __attribute__((noreturn)) platform_reboot(bool bootsel) {
     while (1) tight_loop_contents();
 }
 
+/* "~C put PATH SIZE~", then SIZE raw bytes: a file to the SD card, made
+ * with its directories (frank-ecat's console_put; tools/upload.py). The
+ * console may be a UART with no flow control and a 32-byte FIFO, so the
+ * sender waits for a "+" after every 512 bytes, while they are written. */
+static void console_put(const char *path, unsigned size) {
+    char dir[200];
+    strncpy(dir, path, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = 0;
+    for (char *p = dir + 1; *p; p++)
+        if (*p == '/') { *p = 0; f_mkdir(dir); *p = '/'; }
+    static FIL f;
+    if (f_open(&f, path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+        printf("PUT FAIL open %s\n", path);
+        return;
+    }
+    printf("PUT READY %u\n", size);
+    static uint8_t buf[512];
+    unsigned got = 0, n = 0;
+    uint32_t sum = 0;
+    bool ok = true;
+    while (got < size) {
+        int c = getchar_timeout_us(3000000);
+        if (c < 0) { ok = false; break; }
+        buf[n++] = (uint8_t)c;
+        sum = sum * 31 + (uint8_t)c;
+        got++;
+        if (n == sizeof(buf) || got == size) {
+            UINT w;
+            if (f_write(&f, buf, n, &w) != FR_OK || w != n) { ok = false; break; }
+            n = 0;
+            putchar('+');
+            stdio_flush();
+        }
+    }
+    f_close(&f);
+    printf(ok ? "\nPUT OK %u %08lx\n" : "\nPUT FAIL at %u %08lx\n", got, (unsigned long)sum);
+}
+
+/* "~C type TEXT~": TEXT typed into the guest (autotype's key map) */
+static void console_cmd(char *line) {
+    char path[200];
+    unsigned size;
+    if (sscanf(line, "put %199s %u", path, &size) == 2)
+        console_put(path, size);
+    else if (!strncmp(line, "type ", 5))
+        autotype_text(line + 5);
+    else if (sscanf(line, "insert %c %199s", &(char){0}, path) == 2 &&
+             (line[7] == 'a' || line[7] == 'b' || line[7] == 'A' || line[7] == 'B')) {
+        /* a floppy image from the card's 386/ into A: or B: (the disk UI's insertdisk) */
+        int drive = (line[7] | 0x20) - 'a';
+        printf("insert %c: %s: %s\n", 'A' + drive, path, insertdisk(drive, true, false, path) ? "ok" : "failed");
+    }
+    else if (!strncmp(line, "eject ", 6) &&
+             (line[6] == 'a' || line[6] == 'b' || line[6] == 'A' || line[6] == 'B')) {
+        /* the floppy out of A: or B:, and config.ini saved without it */
+        int drive = (line[6] | 0x20) - 'a';
+        ejectdisk(drive, true);
+        config_save_all();
+        printf("eject %c: saved\n", 'A' + drive);
+    }
+    else if (sscanf(line, "jit %d", &(int){0}) == 1) {   /* the jit setting, saved: at the next boot */
+        int on = atoi(line + 4) != 0;
+        config_set_jit(on);
+        config_save_all();
+        printf("jit=%d saved (next boot)\n", on);
+    }
+    else if (!strcmp(line, "mem")) {           /* the SRAM heap's room (platform_rp2350.c) */
+        extern void heap_report(void);
+        heap_report();
+    }
+#ifdef SDIO_PIN_CMD
+    else if (!strcmp(line, "sd")) {           /* where the card's time went, the caches */
+        extern void sd_stats_report(void);
+        sd_stats_report();
+    }
+    else if (!strcmp(line, "sdbench")) {      /* the card's raw speeds (sd_sdio.c) */
+        extern void sd_bench(void);
+        sd_bench();
+    }
+#endif
+    else if (sscanf(line, "rd %199s", path) == 1) {     /* a file read through FatFs, timed */
+        static FIL f;
+        enum { RD_BUF = 4096 };
+        uint8_t *buf = malloc(RD_BUF);      /* (for the command only: SRAM is tight) */
+        if (!buf) { printf("rd: no memory\n"); return; }
+        if (f_open(&f, path, FA_READ) != FR_OK) { printf("rd: no %s\n", path); free(buf); return; }
+        uint64_t t0 = time_us_64();
+        UINT n, total = 0;
+        while (f_read(&f, buf, RD_BUF, &n) == FR_OK && n) total += n;
+        uint64_t us = time_us_64() - t0;
+        f_close(&f);
+        free(buf);
+        printf("rd %s: %u bytes in %llu ms, %llu KB/s\n", path, total, us / 1000,
+               (unsigned long long)total * 1000000 / 1024 / (us + 1));
+    }
+    else
+        printf("? %s\n", line);
+}
+
 /* Console commands for the bench (bytes from stdio: the UART or USB CDC):
  * "~BOOT~" reboots into BOOTSEL (then picotool load -x), "~RST~" reboots,
- * "~STAT~" prints the clock, voltage and the HDMI output's
- * counters. */
+ * "~STAT~" prints the clock, voltage and the HDMI output's counters,
+ * "~C ...~" console_cmd. */
 static void console_poll(void) {
     static const char *const cmds[] = {"~BOOT~", "~RST~", "~STAT~"};
     static unsigned pos[3];
+    static char cline[256];
+    static int cpos = -1;                /* in a "~C ...~": its length so far */
+    static int cprev;
     int ch;
     while ((ch = getchar_timeout_us(0)) >= 0) {
+        if (cpos >= 0) {
+            if (ch == '~') {
+                cline[cpos] = 0;
+                cpos = -1;
+                console_cmd(cline);
+            } else if (cpos < (int)sizeof(cline) - 1)
+                cline[cpos++] = (char)ch;
+            continue;
+        }
+        if (cprev == '~' && ch == 'C') {
+            cprev = 0;
+            if ((ch = getchar_timeout_us(100000)) == ' ') { cpos = 0; continue; }
+            if (ch < 0) continue;
+        }
+        cprev = ch;
         for (int c = 0; c < 3; c++) {
             const char *m = cmds[c];
             pos[c] = (ch == m[pos[c]]) ? pos[c] + 1 : (ch == m[0]);
@@ -1460,6 +1613,9 @@ static void __not_in_flash_func(core1_entry)(void) {
 	add_repeating_timer_us(-MIXER_TICK_US, timer_callback0, pc, &m_timer);
     while(1) {
         repeat_me_often();
+#if ADLIB_CORE1
+        adlib_core1_poll(pc->adlib);    /* between FIFO refills: 16 samples a call */
+#endif
         if (!SELECT_VGA) hdmi_watchdog();
         sleep_us(1);
     }
@@ -1510,6 +1666,8 @@ static void show_welcome_screen(void) {
     osd_print_center(wy + 10, "Platform: RP2350-PiZero", OSD_ATTR(OSD_LIGHTGREEN, OSD_BLUE));
 #elif defined(BOARD_C2)
     osd_print_center(wy + 10, "Platform: FRANK Core 2", OSD_ATTR(OSD_LIGHTGREEN, OSD_BLUE));
+#elif defined(BOARD_NX)
+    osd_print_center(wy + 10, "Platform: FRANK Next", OSD_ATTR(OSD_LIGHTGREEN, OSD_BLUE));
 #else
     osd_print_center(wy + 10, "Platform: Unknown", OSD_ATTR(OSD_LIGHTGREEN, OSD_BLUE));
 #endif
@@ -1608,6 +1766,8 @@ int main(void) {
     DBG_PRINT("  Board: Z2 (Waveshare RP2350-PiZero)\n");
 #elif defined(BOARD_C2)
     DBG_PRINT("  Board: C2 (FRANK Core 2 master)\n");
+#elif defined(BOARD_NX)
+    DBG_PRINT("  Board: NX (FRANK Next master)\n");
 #else
     DBG_PRINT("  Board: Unknown\n");
 #endif
@@ -1629,6 +1789,11 @@ int main(void) {
         while (true) {
             sleep_ms(1000);
         }
+    }
+
+    {   /* what pc_new() left of the SRAM heap: the margin SRAM changes eat */
+        extern void heap_report(void);
+        heap_report();
     }
 
     // Start the core-0 cycle counter before emulation begins.

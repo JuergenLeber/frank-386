@@ -34,10 +34,16 @@
 #endif
 #include <hardware/clocks.h>
 #include <hardware/gpio.h>
+#if I2S_CODEC_TLV320
+#include "tlv320.h"
+#endif
 
 static uint8_t volume = 0; // 0 - MAX vol, 16 - silece (for i2s, for pwm - 12)
 
 #if HAS_AUDIO_I2S
+#ifndef I2S_PIO
+#define I2S_PIO pio2    /* RP2350 only */
+#endif
 /**
  * return the default i2s context used to store information about the setup
  */
@@ -47,7 +53,7 @@ i2s_config_t i2s_get_default_config(void) {
             .channel_count = 2,
     		.data_pin = I2S_DATA_PIN,
 	    	.clock_pin_base = I2S_CLOCK_PIN_BASE,
-            .pio = pio2, // RP2350 only
+            .pio = I2S_PIO,
             .sm = 0,
             .dma_channel = 0,
             .dma_buf = NULL,
@@ -245,6 +251,10 @@ void audio_init(void) {
         i2s_volume(&i2s_config, 0);
         i2s_init(&i2s_config);
         sleep_ms(100);
+#if I2S_CODEC_TLV320
+        /* the codec's PLL locks to BCLK: configured once the clocks run */
+        tlv320_init(CODEC_I2C_SDA_PIN, CODEC_I2C_SCL_PIN);
+#endif
         return;
     }
 #endif
