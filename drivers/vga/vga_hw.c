@@ -133,9 +133,8 @@ int gfx_height = 200;
 int gfx_line_offset = 40;  // Words per line (40 for 320px EGA, 80 for 640px)
 int gfx_sram_stride = 41;  // Words per line in SRAM buffer (width/8 + 1)
 
-// Cursor state
-int cursor_x = 0, cursor_y = 0;
-int cursor_start = 0, cursor_end = 15;
+// Cursor state, as the renderers see it: one word (see vga_hw.h)
+volatile uint32_t cursor_state;
 int cursor_blink_state = 1;
 
 // Direct pointer to VGA register state (set once by core0 after vga_init).
@@ -658,6 +657,17 @@ static void __time_critical_func(render_text_line)(uint32_t line, uint32_t *outp
     int double_h = (cols == 40);  // 40 columns => 2x horizontal scaling
 
     if (char_row < 25) {
+        /* The cursor, read once for the line: it is one word, published by
+         * core 0 in a single store, so it is never half new (column 0 of
+         * the line below with the old row put cursor dashes at the left of
+         * the screen while text scrolled). -1: not on this line. */
+        const uint32_t cur = cursor_state;
+        const int cursor_col =
+            (cur & CURSOR_VISIBLE) &&
+            char_row == ((cur >> CURSOR_Y_SHIFT) & 0xff) &&
+            glyph_line >= ((cur >> CURSOR_START_SHIFT) & 0xf) &&
+            glyph_line <= ((cur >> CURSOR_END_SHIFT) & 0xf)
+                ? (int)(cur & 0xff) : -1;
         // Use snapped start address for the frame (prevents mid-frame tearing).
         const uint32_t *base = (const uint32_t *)(gfx_buffer + ((uint32_t)frame_vram_offset << 2));
         const uint32_t *text_row = base + (char_row * (uint32_t)text_stride_cells);
@@ -678,10 +688,7 @@ static void __time_critical_func(render_text_line)(uint32_t line, uint32_t *outp
             }
             uint16_t *pal = &txt_palette_fast[(attr & 0x7F) * 4];
 
-            if (cursor_blink_state && col == cursor_x &&
-                char_row == (uint32_t)cursor_y &&
-                glyph_line >= (uint32_t)cursor_start &&
-                glyph_line <= (uint32_t)cursor_end) {
+            if (col == cursor_col) {
                 glyph = 0xFF;
             }
 
@@ -792,10 +799,22 @@ static void vga_hw_new_frame_deferred(void) {
     int cx, cy, cs, ce, cv;
     vga_get_cursor_info(vga_state, &cx, &cy, &cs, &ce, &cv);
     int char_height = vga_get_char_height(vga_state);
-    if (cv) {
-        vga_hw_set_cursor(cx, cy, cs, ce, char_height);
-        // Sync cursor blink phase with emulator
+    /* The guest sets the cursor in two OUTs (CRTC 0Eh high byte, 0Fh low;
+     * 0Ah/0Bh for the shape), and this runs from a timer interrupt on the
+     * emulator's own core: it can come between them and see a position
+     * that is half old, half new, which then showed for a whole frame.
+     * Take a cursor only once two frames in a row agree on it; a mixed
+     * value lasts microseconds, never two frames. */
+    static int last_cx = -2, last_cy, last_cs, last_ce, last_cv;
+    bool cursor_steady = cx == last_cx && cy == last_cy && cs == last_cs &&
+                         ce == last_ce && cv == last_cv;
+    last_cx = cx; last_cy = cy; last_cs = cs; last_ce = ce; last_cv = cv;
+    if (!cursor_steady) {
+        /* keep showing the cursor as it was */
+    } else if (cv) {
+        // Blink phase first: vga_hw_set_cursor() publishes it with the rest
         cursor_blink_state = vga_get_cursor_blink_phase(vga_state);
+        vga_hw_set_cursor(cx, cy, cs, ce, char_height);
     } else {
         vga_hw_set_cursor(-1, -1, 0, 0, 16);  // Hide cursor
     }
@@ -1283,20 +1302,28 @@ static inline void vga_hw_set_mode(int mode) {
 }
 
 void __time_critical_func(vga_hw_set_cursor)(int x, int y, int start, int end, int char_height) {
-    cursor_x = x;
-    cursor_y = y;
     // Scale cursor scanlines from emulated char_height to our 16-line font
     // For example: if char_height=8 and cursor is at scanlines 6-7,
     // we scale to 12-15 for a 16-line font (preserving bottom position)
+    int cs, ce;
     if (char_height > 0 && char_height != 16) {
-        cursor_start = start * 16 / char_height;
-        cursor_end = (end + 1) * 16 / char_height - 1;
-        if (cursor_end < cursor_start) cursor_end = cursor_start;
-        if (cursor_end > 15) cursor_end = 15;
+        cs = start * 16 / char_height;
+        ce = (end + 1) * 16 / char_height - 1;
+        if (ce < cs) ce = cs;
+        if (ce > 15) ce = 15;
     } else {
-        cursor_start = start;
-        cursor_end = end;
+        cs = start;
+        ce = end;
     }
+    /* Everything in one store: the line IRQ on core 1 reads it at any
+     * moment, and a cursor with the new column but the old row (written
+     * one after the other) showed as a dash at the start of a line. */
+    uint32_t v = 0;
+    if (x >= 0 && y >= 0 && x <= 0xff && y <= 0xff && cursor_blink_state) {
+        v = CURSOR_VISIBLE | (uint32_t)x | (uint32_t)y << CURSOR_Y_SHIFT |
+            (uint32_t)(cs & 0xf) << CURSOR_START_SHIFT | (uint32_t)(ce & 0xf) << CURSOR_END_SHIFT;
+    }
+    cursor_state = v;
 }
 
 // These setters are no longer used — ISR reads VGA registers directly.

@@ -55,6 +55,16 @@ void vga_hw_set_boot_output(bool select_vga);
 // Initialize VGA hardware subsystem
 void vga_hw_init(void);
 
+// The text cursor as the renderers read it: one word, written in a single
+// store by vga_hw_set_cursor(), so core 1 never sees it half updated.
+// Column in bits 0-7, row 8-15, first and last scanline (0..15) 16-19 and
+// 20-23; CURSOR_VISIBLE clear: no cursor (hidden, or the blink's off phase).
+#define CURSOR_Y_SHIFT      8
+#define CURSOR_START_SHIFT  16
+#define CURSOR_END_SHIFT    20
+#define CURSOR_VISIBLE      (1u << 31)
+extern volatile uint32_t cursor_state;
+
 // Set cursor position and size for text mode
 // char_height is the emulated character cell height (for scaling cursor to 16-line font)
 void vga_hw_set_cursor(int x, int y, int start, int end, int char_height);

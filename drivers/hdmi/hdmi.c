@@ -66,9 +66,7 @@ extern uint16_t frame_vram_offset;
 extern uint8_t  frame_pixel_panning;
 extern int      frame_line_compare;
 // Cursor state
-extern int cursor_x, cursor_y;
-extern int cursor_start, cursor_end;
-extern int cursor_blink_state;
+#include "vga_hw.h" /* cursor_state */
 
 extern int active_start;
 extern int active_end;
@@ -276,6 +274,17 @@ static void __time_critical_func(render_text_line)(uint32_t line, uint8_t *outpu
     int double_h = (cols == 40);  // 40 columns => 2x horizontal scaling
 
     if (char_row < 25) {
+        /* The cursor, read once for the line: it is one word, published by
+         * core 0 in a single store, so it is never half new (column 0 of
+         * the line below with the old row put cursor dashes at the left of
+         * the screen while text scrolled). -1: not on this line. */
+        const uint32_t cur = cursor_state;
+        const int cursor_col =
+            (cur & CURSOR_VISIBLE) &&
+            char_row == ((cur >> CURSOR_Y_SHIFT) & 0xff) &&
+            glyph_line >= ((cur >> CURSOR_START_SHIFT) & 0xf) &&
+            glyph_line <= ((cur >> CURSOR_END_SHIFT) & 0xf)
+                ? (int)(cur & 0xff) : -1;
         // Use snapped start address for the frame (prevents mid-frame tearing).
         const uint32_t *base = (const uint32_t *)(gfx_buffer + ((uint32_t)frame_vram_offset << 2));
         const uint32_t *text_row = base + (char_row * (uint32_t)text_stride_cells);
@@ -285,10 +294,7 @@ static void __time_critical_func(render_text_line)(uint32_t line, uint8_t *outpu
             uint8_t ch   = (uint8_t)(cell & 0xFF);
             uint8_t attr = (uint8_t)(cell >> 8);
             register uint8_t glyph;
-            if (cursor_blink_state && col == cursor_x &&
-                char_row == (uint32_t)cursor_y &&
-                glyph_line >= (uint32_t)cursor_start &&
-                glyph_line <= (uint32_t)cursor_end) {
+            if (col == cursor_col) {
                 glyph = 0xFF;
             } else {
                 const uint8_t *fp = vga_get_font_ptr(vga_state, ch, (attr >> 3) & 1);
