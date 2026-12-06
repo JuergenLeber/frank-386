@@ -19,7 +19,6 @@
 #include "hardware/gpio.h"
 #include "hardware/flash.h"
 #include "hardware/watchdog.h"
-#include "hardware/adc.h"
 
 #include "hardware/structs/qmi.h"
 
@@ -1384,23 +1383,9 @@ void __attribute__((noreturn)) platform_reboot(bool bootsel) {
     while (1) tight_loop_contents();
 }
 
-/* The chip's temperature in tenths of a degree C, from the on-die sensor
- * (datasheet formula, ADC reference taken as 3.3 V: a few degrees off) */
-static int chip_temp_deci_c(void) {
-    static bool ready;
-    if (!ready) {
-        adc_init();
-        adc_set_temp_sensor_enabled(true);
-        ready = true;
-    }
-    adc_select_input(ADC_TEMPERATURE_CHANNEL_NUM);
-    float v = adc_read() * (3.3f / 4096.0f);
-    return (int)((27.0f - (v - 0.706f) / 0.001721f) * 10.0f);
-}
-
 /* Console commands for the bench (bytes from stdio: the UART or USB CDC):
  * "~BOOT~" reboots into BOOTSEL (then picotool load -x), "~RST~" reboots,
- * "~STAT~" prints the clock, voltage, chip temperature and the HDMI output's
+ * "~STAT~" prints the clock, voltage and the HDMI output's
  * counters. */
 static void console_poll(void) {
     static const char *const cmds[] = {"~BOOT~", "~RST~", "~STAT~"};
@@ -1414,10 +1399,9 @@ static void console_poll(void) {
             pos[c] = 0;
             if (c == 2) {
                 extern bool SELECT_VGA;
-                int t = chip_temp_deci_c();
-                printf("\nchip: %lu MHz, %u mV, %d.%d C\n",
+                printf("\nchip: %lu MHz, %u mV\n",
                        (unsigned long)(clock_get_hz(clk_sys) / 1000000),
-                       vreg_to_mv(vreg_get_voltage()), t / 10, (t < 0 ? -t : t) % 10);
+                       vreg_to_mv(vreg_get_voltage()));
                 if (!SELECT_VGA)
                     printf("HDMI: frames %lu, line IRQ max %lu us, starved frames %lu, "
                            "restarts %lu, audio underruns %lu, drops %lu\n",

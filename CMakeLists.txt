@@ -504,7 +504,6 @@ target_link_libraries(${BUILD_NAME}
     hardware_pio
     hardware_clocks
     hardware_vreg
-    hardware_adc
     hardware_flash
     hardware_watchdog
     hardware_irq
